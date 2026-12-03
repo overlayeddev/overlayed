@@ -30,7 +30,7 @@ export default defineConfig(async () => ({
     port: 1420,
     strictPort: true,
   },
-  envPrefix: ["VITE_", "TAURI_"],
+  envPrefix: ["VITE_", "TAURI_ENV_"],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),
