@@ -9,6 +9,7 @@ import type { Update } from "@tauri-apps/plugin-updater";
 import { Configuration } from "./configuration";
 import { Placement } from "./placement";
 import { Hotkeys } from "./hotkeys";
+import { Games } from "./games";
 
 function Link({ icon: Icon, url }: { icon: IconType; url: string }) {
   return (
@@ -19,7 +20,7 @@ function Link({ icon: Icon, url }: { icon: IconType; url: string }) {
 }
 
 export const SettingsView = ({ update }: { update: Update | null }) => {
-  const { canary } = usePlatformInfo();
+  const { canary, os } = usePlatformInfo();
   const [currentTab, setCurrentTab] = useState("account");
   return (
     <div className="bg-zinc-900 w-[calc(100vw)] h-full">
@@ -29,11 +30,14 @@ export const SettingsView = ({ update }: { update: Update | null }) => {
           setCurrentTab(value);
         }}
       >
-        <TabsList className="grid w-full grid-cols-5 rounded-t-none [&>button]:text-xs">
+        <TabsList
+          className={`grid w-full ${os === "windows" ? "grid-cols-6" : "grid-cols-5"} rounded-t-none [&>button]:text-xs`}
+        >
           <TabsTrigger value="account">General</TabsTrigger>
           <TabsTrigger value="configuration">Configuration</TabsTrigger>
           <TabsTrigger value="placement">Position</TabsTrigger>
           <TabsTrigger value="hotkeys">Hotkeys</TabsTrigger>
+          {os === "windows" && <TabsTrigger value="games">Games</TabsTrigger>}
           <TabsTrigger value="join-history">Join History</TabsTrigger>
         </TabsList>
         {canary && (
@@ -57,6 +61,11 @@ export const SettingsView = ({ update }: { update: Update | null }) => {
           <TabsContent tabIndex={-1} value="hotkeys">
             <Hotkeys />
           </TabsContent>
+          {os === "windows" && (
+            <TabsContent tabIndex={-1} value="games">
+              <Games />
+            </TabsContent>
+          )}
           <TabsContent tabIndex={-1} forceMount value="join-history">
             <div style={{ display: currentTab === "join-history" ? "block" : "none" }}>
               <JoinHistory />

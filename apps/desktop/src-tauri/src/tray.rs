@@ -55,6 +55,19 @@ impl Tray {
         }
       }
       TRAY_SHOW_APP => {
+        // A game filter must not reveal the HUD over unrelated windows.
+        #[cfg(windows)]
+        if crate::games::enabled(app) {
+          if app.state::<hotkeys::OverlayVisibility>().is_hidden() {
+            let _ = app.emit_to(MAIN_WINDOW_NAME, hotkeys::SHOW_OVERLAY, ());
+          }
+          if let Some(settings) = app.get_webview_window(SETTINGS_WINDOW_NAME) {
+            let _ = settings.show();
+            let _ = settings.unminimize();
+            let _ = settings.set_focus();
+          }
+          return;
+        }
         if app.state::<hotkeys::OverlayVisibility>().is_hidden() {
           if let Err(error) = app.emit_to(MAIN_WINDOW_NAME, hotkeys::SHOW_OVERLAY, ()) {
             log::warn!("Could not restore overlay visibility from tray: {error}");
@@ -90,6 +103,10 @@ impl Tray {
       TRAY_OPEN_DEVTOOLS_MAIN => {
         let window = app.get_webview_window(MAIN_WINDOW_NAME).unwrap();
         window.open_devtools();
+        #[cfg(windows)]
+        if crate::games::enabled(app) {
+          return;
+        }
         window.show().unwrap();
       }
       TRAY_OPEN_DEVTOOLS_SETTINGS => {
