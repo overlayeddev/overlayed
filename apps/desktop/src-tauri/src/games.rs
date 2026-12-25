@@ -202,7 +202,7 @@ mod native {
     },
     System::Threading::{
       OpenProcess, OpenThread, QueryFullProcessImageNameW, WaitForSingleObject,
-      PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE,
+      PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, THREAD_SYNCHRONIZE,
     },
     UI::WindowsAndMessaging::*,
   };
@@ -291,21 +291,21 @@ mod native {
 
   struct CachedWindow {
     owner: WindowOwner,
-    thread: Option<OwnedHandle>,
+    lifetime: Option<OwnedHandle>,
     name: Option<String>,
     checked: Instant,
   }
 
   impl CachedWindow {
-    fn thread_is_alive(&self) -> bool {
-      self.thread.as_ref().is_some_and(|thread| unsafe {
+    fn owner_is_alive(&self) -> bool {
+      self.lifetime.as_ref().is_some_and(|thread| unsafe {
         WaitForSingleObject(thread.as_raw_handle() as isize, 0) == WAIT_TIMEOUT
       })
     }
 
     fn is_current(&self, owner: WindowOwner, now: Instant) -> bool {
       self.owner == owner
-        && (self.thread.is_none() || self.thread_is_alive())
+        && (self.lifetime.is_none() || self.owner_is_alive())
         && (self.name.is_some() || now.duration_since(self.checked) < RETRY_DELAY)
     }
   }
@@ -334,17 +334,20 @@ mod native {
         return;
       }
 
-      // A live owner thread lets us detect a process exit even if Windows reuses
-      // the HWND and IDs between polls. Request synchronization only.
-      let handle = unsafe { OpenThread(THREAD_SYNCHRONIZE, 0, owner.tid) };
-      let thread = (handle != 0).then(|| unsafe { OwnedHandle::from_raw_handle(handle as _) });
+      // Keep a handle that signals on exit so reused window and process IDs
+      // cannot carry a cached executable name forward. Synchronization is enough.
+      let mut handle = unsafe { OpenThread(THREAD_SYNCHRONIZE, 0, owner.tid) };
+      if handle == 0 {
+        handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, owner.pid) };
+      }
+      let lifetime = (handle != 0).then(|| unsafe { OwnedHandle::from_raw_handle(handle as _) });
       let mut entry = CachedWindow {
         owner,
-        thread,
+        lifetime,
         name: None,
         checked: now,
       };
-      if entry.thread_is_alive() {
+      if entry.owner_is_alive() {
         entry.name = lookup(owner.pid);
       }
       self.cached = Some(entry);
@@ -361,7 +364,7 @@ mod native {
         if hwnd == hud
           && self.cached.as_ref().is_some_and(|entry| {
             entry.name.is_some()
-              && entry.thread_is_alive()
+              && entry.owner_is_alive()
               && WindowOwner::get(entry.owner.hwnd) == Some(entry.owner)
               && unsafe {
                 IsWindowVisible(entry.owner.hwnd) != 0 && IsIconic(entry.owner.hwnd) == 0
@@ -382,7 +385,7 @@ mod native {
       self
         .cached
         .as_ref()
-        .filter(|entry| entry.thread_is_alive())
+        .filter(|entry| entry.owner_is_alive())
         .and_then(|entry| entry.name.as_deref())
         .map_or(Foreground::Other, Foreground::App)
     }
@@ -405,26 +408,24 @@ mod native {
       let mut cache = ForegroundLookup::default();
       let owner = test_owner();
       let now = Instant::now();
-      let mut snapshots = 0;
-      let mut fallback = |_| {
-        snapshots += 1;
+      let snapshots = std::cell::Cell::new(0);
+      let fallback = |_| {
+        snapshots.set(snapshots.get() + 1);
         snapshot_name(owner.pid)
       };
 
       for tick in 0..20 {
-        cache.resolve(
-          owner,
-          now + Duration::from_millis(tick * 250),
-          &mut fallback,
-        );
+        cache.resolve(owner, now + Duration::from_millis(tick * 250), fallback);
         assert!(cache.cached.as_ref().unwrap().name.is_some());
       }
 
+      assert_eq!(snapshots.get(), 1);
+
       let other_window = WindowOwner { hwnd: 2, ..owner };
-      cache.resolve(other_window, now + Duration::from_secs(5), &mut fallback);
+      cache.resolve(other_window, now + Duration::from_secs(5), fallback);
       cache.clear();
-      cache.resolve(owner, now + Duration::from_secs(6), &mut fallback);
-      assert_eq!(snapshots, 3);
+      cache.resolve(owner, now + Duration::from_secs(6), fallback);
+      assert_eq!(snapshots.get(), 3);
     }
 
     #[test]
