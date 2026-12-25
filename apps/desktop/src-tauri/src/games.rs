@@ -26,6 +26,45 @@ impl Filter {
   }
 }
 
+#[cfg(any(windows, test))]
+enum Foreground<'a> {
+  Hud,
+  App(&'a str),
+  Other,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Visibility {
+  last_game: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+impl Visibility {
+  fn update(&mut self, filter: &Filter, foreground: Foreground<'_>) -> bool {
+    if !filter.enabled {
+      self.last_game = None;
+      return true;
+    }
+
+    let active = match foreground {
+      Foreground::Hud => self.last_game.as_deref(),
+      Foreground::App(name) => Some(name),
+      Foreground::Other => None,
+    };
+    if !filter.allows(active) {
+      self.last_game = None;
+      return false;
+    }
+    if let Foreground::App(name) = foreground {
+      if self.last_game.as_deref() != Some(name) {
+        self.last_game = Some(name.to_owned());
+      }
+    }
+    true
+  }
+}
+
 pub struct Controller {
   file: PathBuf,
   current: Mutex<Filter>,
@@ -106,15 +145,23 @@ fn start_worker(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
   std::thread::spawn(move || {
     let state = app.state::<Controller>();
     let mut filter = state.current.lock().unwrap();
+    let mut lookup = native::ForegroundLookup::default();
+    let mut visibility = Visibility::default();
     loop {
       if !filter.enabled {
-        native::set_visible(hwnd, true);
+        lookup.clear();
+        native::set_visible(hwnd, visibility.update(&filter, Foreground::Other));
         // No timer or foreground queries in manual mode.
         filter = state.changed.wait_while(filter, |f| !f.enabled).unwrap();
         continue;
       }
-      let active = native::foreground();
-      native::set_visible(hwnd, filter.allows(active.as_deref()));
+      let active = if filter.games.is_empty() {
+        lookup.clear();
+        Foreground::Other
+      } else {
+        lookup.foreground(hwnd)
+      };
+      native::set_visible(hwnd, visibility.update(&filter, active));
       filter = state
         .changed
         .wait_timeout(filter, std::time::Duration::from_millis(250))
@@ -127,14 +174,20 @@ fn start_worker(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 mod native {
+  use super::Foreground;
+  use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    time::{Duration, Instant},
+  };
   use windows_sys::Win32::{
-    Foundation::{CloseHandle, BOOL, HWND, INVALID_HANDLE_VALUE, LPARAM},
+    Foundation::{CloseHandle, BOOL, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT},
     System::Diagnostics::ToolHelp::{
       CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
       TH32CS_SNAPPROCESS,
     },
     System::Threading::{
-      OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+      OpenProcess, OpenThread, QueryFullProcessImageNameW, WaitForSingleObject,
+      PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SYNCHRONIZE,
     },
     UI::WindowsAndMessaging::*,
   };
@@ -188,28 +241,215 @@ mod native {
     Some(full.rsplit('\\').next()?.to_owned())
   }
 
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  struct WindowOwner {
+    hwnd: HWND,
+    pid: u32,
+    tid: u32,
+  }
+
+  impl WindowOwner {
+    fn get(hwnd: HWND) -> Option<Self> {
+      if hwnd == 0 {
+        return None;
+      }
+      let mut pid = 0;
+      let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+      (tid != 0 && pid != 0).then_some(Self { hwnd, pid, tid })
+    }
+  }
+
+  fn process_name(pid: u32) -> Option<String> {
+    image_name(pid).or_else(|| snapshot_name(pid))
+  }
+
   fn executable(hwnd: HWND) -> Option<String> {
-    if hwnd == 0 {
+    let owner = WindowOwner::get(hwnd)?;
+    if owner.pid == std::process::id() {
       return None;
     }
-    let mut pid = 0;
-    unsafe {
-      GetWindowThreadProcessId(hwnd, &mut pid);
+    let name = process_name(owner.pid)?;
+    (WindowOwner::get(hwnd) == Some(owner)).then_some(name)
+  }
+
+  const RETRY_DELAY: Duration = Duration::from_secs(2);
+
+  struct CachedWindow {
+    owner: WindowOwner,
+    thread: Option<OwnedHandle>,
+    name: Option<String>,
+    checked: Instant,
+  }
+
+  impl CachedWindow {
+    fn thread_is_alive(&self) -> bool {
+      self.thread.as_ref().is_some_and(|thread| unsafe {
+        WaitForSingleObject(thread.as_raw_handle() as isize, 0) == WAIT_TIMEOUT
+      })
     }
-    if pid == 0 || pid == std::process::id() {
-      return None;
+
+    fn is_current(&self, owner: WindowOwner, now: Instant) -> bool {
+      self.owner == owner
+        && (self.thread.is_none() || self.thread_is_alive())
+        && (self.name.is_some() || now.duration_since(self.checked) < RETRY_DELAY)
     }
-    let name = image_name(pid).or_else(|| snapshot_name(pid))?;
-    let mut confirmed_pid = 0;
-    unsafe {
-      GetWindowThreadProcessId(hwnd, &mut confirmed_pid);
+  }
+
+  #[derive(Default)]
+  pub struct ForegroundLookup {
+    cached: Option<CachedWindow>,
+  }
+
+  impl ForegroundLookup {
+    pub fn clear(&mut self) {
+      self.cached = None;
     }
-    (pid == confirmed_pid).then_some(name)
+
+    fn resolve(
+      &mut self,
+      owner: WindowOwner,
+      now: Instant,
+      lookup: impl FnOnce(u32) -> Option<String>,
+    ) {
+      if self
+        .cached
+        .as_ref()
+        .is_some_and(|entry| entry.is_current(owner, now))
+      {
+        return;
+      }
+
+      // A live owner thread lets us detect a process exit even if Windows reuses
+      // the HWND and IDs between polls. Request synchronization only.
+      let handle = unsafe { OpenThread(THREAD_SYNCHRONIZE, 0, owner.tid) };
+      let thread = (handle != 0).then(|| unsafe { OwnedHandle::from_raw_handle(handle as _) });
+      let mut entry = CachedWindow {
+        owner,
+        thread,
+        name: None,
+        checked: now,
+      };
+      if entry.thread_is_alive() {
+        entry.name = lookup(owner.pid);
+      }
+      self.cached = Some(entry);
+    }
+
+    pub fn foreground(&mut self, hud: HWND) -> Foreground<'_> {
+      let hwnd = unsafe { GetForegroundWindow() };
+      let Some(owner) = WindowOwner::get(hwnd) else {
+        self.clear();
+        return Foreground::Other;
+      };
+      if owner.pid == std::process::id() {
+        // Retain the backing game only while its window and owner still exist.
+        if hwnd == hud
+          && self.cached.as_ref().is_some_and(|entry| {
+            entry.name.is_some()
+              && entry.thread_is_alive()
+              && WindowOwner::get(entry.owner.hwnd) == Some(entry.owner)
+              && unsafe {
+                IsWindowVisible(entry.owner.hwnd) != 0 && IsIconic(entry.owner.hwnd) == 0
+              }
+          })
+        {
+          return Foreground::Hud;
+        }
+        self.clear();
+        return Foreground::Other;
+      }
+
+      self.resolve(owner, Instant::now(), process_name);
+      if hwnd != unsafe { GetForegroundWindow() } || WindowOwner::get(hwnd) != Some(owner) {
+        self.clear();
+        return Foreground::Other;
+      }
+      self
+        .cached
+        .as_ref()
+        .filter(|entry| entry.thread_is_alive())
+        .and_then(|entry| entry.name.as_deref())
+        .map_or(Foreground::Other, Foreground::App)
+    }
   }
 
   #[cfg(test)]
   mod tests {
     use super::*;
+
+    fn test_owner() -> WindowOwner {
+      WindowOwner {
+        hwnd: 1,
+        pid: std::process::id(),
+        tid: unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+      }
+    }
+
+    #[test]
+    fn stable_foreground_reuses_fallback_but_window_changes_invalidate_it() {
+      let mut cache = ForegroundLookup::default();
+      let owner = test_owner();
+      let now = Instant::now();
+      let mut snapshots = 0;
+      let mut fallback = |_| {
+        snapshots += 1;
+        snapshot_name(owner.pid)
+      };
+
+      for tick in 0..20 {
+        cache.resolve(
+          owner,
+          now + Duration::from_millis(tick * 250),
+          &mut fallback,
+        );
+        assert!(cache.cached.as_ref().unwrap().name.is_some());
+      }
+
+      let other_window = WindowOwner { hwnd: 2, ..owner };
+      cache.resolve(other_window, now + Duration::from_secs(5), &mut fallback);
+      cache.clear();
+      cache.resolve(owner, now + Duration::from_secs(6), &mut fallback);
+      assert_eq!(snapshots, 3);
+    }
+
+    #[test]
+    fn failed_lookup_retries_after_cooldown() {
+      let mut cache = ForegroundLookup::default();
+      let owner = test_owner();
+      let now = Instant::now();
+
+      cache.resolve(owner, now, |_| None);
+      cache.resolve(owner, now + Duration::from_millis(250), |_| {
+        panic!("retried too soon")
+      });
+      assert!(cache.cached.as_ref().unwrap().name.is_none());
+      cache.resolve(owner, now + RETRY_DELAY, |_| Some("game.exe".into()));
+      assert_eq!(
+        cache.cached.as_ref().unwrap().name.as_deref(),
+        Some("game.exe")
+      );
+    }
+
+    #[test]
+    fn an_exited_owner_invalidates_the_same_window_and_ids() {
+      let (id_tx, id_rx) = std::sync::mpsc::channel();
+      let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+      let worker = std::thread::spawn(move || {
+        id_tx.send(test_owner()).unwrap();
+        stop_rx.recv().unwrap();
+      });
+      let owner = id_rx.recv().unwrap();
+      let now = Instant::now();
+      let mut cache = ForegroundLookup::default();
+      cache.resolve(owner, now, |_| Some("game.exe".into()));
+
+      stop_tx.send(()).unwrap();
+      worker.join().unwrap();
+
+      assert!(!cache.cached.as_ref().unwrap().is_current(owner, now));
+      cache.resolve(owner, now, |_| None);
+      assert!(cache.cached.as_ref().unwrap().name.is_none());
+    }
 
     #[test]
     fn public_process_list_returns_current_executable() {
@@ -221,12 +461,6 @@ mod native {
         "{actual} != {expected}"
       );
     }
-  }
-
-  pub fn foreground() -> Option<String> {
-    let hwnd = unsafe { GetForegroundWindow() };
-    let name = executable(hwnd)?;
-    (hwnd == unsafe { GetForegroundWindow() }).then_some(name)
   }
 
   pub fn windows() -> Vec<String> {
@@ -260,6 +494,47 @@ mod native {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn interacting_with_hud_preserves_only_the_current_allowed_game() {
+    use Foreground::*;
+    let mut visibility = Visibility::default();
+    let mut filter = Filter {
+      enabled: true,
+      games: vec!["game.exe".into()],
+    };
+
+    assert!(!visibility.update(&filter, Hud));
+    assert!(visibility.update(&filter, App("GAME.exe")));
+    assert!(visibility.update(&filter, Hud));
+    assert!(!visibility.update(&filter, App("browser.exe")));
+    assert!(!visibility.update(&filter, Hud));
+
+    assert!(visibility.update(&filter, App("game.exe")));
+    assert!(!visibility.update(&filter, Other)); // Settings or an unknown window.
+    assert!(!visibility.update(&filter, Hud));
+    assert!(visibility.update(&filter, App("game.exe")));
+
+    filter.games.clear();
+    assert!(!visibility.update(&filter, Hud));
+    assert!(!visibility.update(&filter, App("game.exe")));
+  }
+
+  #[test]
+  fn manual_mode_does_not_keep_an_allowed_game_for_the_next_enable() {
+    use Foreground::*;
+    let mut visibility = Visibility::default();
+    let mut filter = Filter {
+      enabled: true,
+      games: vec!["game.exe".into()],
+    };
+
+    assert!(visibility.update(&filter, App("game.exe")));
+    filter.enabled = false;
+    assert!(visibility.update(&filter, Other));
+    filter.enabled = true;
+    assert!(!visibility.update(&filter, Hud));
+  }
 
   #[test]
   fn foreground_only() {
