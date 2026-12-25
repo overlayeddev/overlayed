@@ -75,7 +75,8 @@ export function Games() {
         onSubmit={e => {
           e.preventDefault();
           const game = name.trim();
-          if (!/^[^\\/:*?"<>|\x00-\x1f]+\.exe$/i.test(game)) {
+          const hasControlCharacter = [...game].some(character => character.charCodeAt(0) < 32);
+          if (hasControlCharacter || !/^[^\\/:*?"<>|]+\.exe$/i.test(game)) {
             return setError("Enter a filename ending in .exe.");
           }
           if (filter.games.some(g => g.toLowerCase() === game.toLowerCase())) return setError("Already listed.");
