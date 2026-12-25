@@ -216,7 +216,10 @@ mod native {
       let expected = std::env::current_exe().unwrap();
       let expected = expected.file_name().unwrap().to_string_lossy();
       let actual = snapshot_name(std::process::id()).unwrap();
-      assert!(actual.eq_ignore_ascii_case(&expected), "{actual} != {expected}");
+      assert!(
+        actual.eq_ignore_ascii_case(&expected),
+        "{actual} != {expected}"
+      );
     }
   }
 
