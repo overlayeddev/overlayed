@@ -108,16 +108,31 @@ pub fn enabled(app: &AppHandle) -> bool {
   app.state::<Controller>().current.lock().unwrap().enabled
 }
 
+#[cfg(any(windows, test))]
+fn load_filter(read: std::io::Result<Vec<u8>>, warn: impl FnOnce(&str)) -> Filter {
+  match read {
+    Ok(bytes) => match serde_json::from_slice(&bytes) {
+      Ok(filter) => return filter,
+      Err(error) => warn(&format!(
+        "Could not parse foreground game settings ({:?})",
+        error.classify()
+      )),
+    },
+    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    Err(error) => warn(&format!(
+      "Could not read foreground game settings ({:?})",
+      error.kind()
+    )),
+  }
+  Filter::default()
+}
+
 #[cfg(windows)]
 pub fn start(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
-  use std::fs;
   let dir = window.app_handle().path().app_config_dir()?;
 
   let file = dir.join("foreground-games.json");
-  let filter = fs::read(&file)
-    .ok()
-    .and_then(|b| serde_json::from_slice(&b).ok())
-    .unwrap_or_default();
+  let filter = load_filter(std::fs::read(&file), |warning| log::warn!("{warning}"));
   window.app_handle().manage(Controller {
     file,
     current: Mutex::new(filter),
@@ -534,6 +549,45 @@ mod tests {
     assert!(visibility.update(&filter, Other));
     filter.enabled = true;
     assert!(!visibility.update(&filter, Hud));
+  }
+
+  #[test]
+  fn missing_settings_are_silent_and_valid_settings_are_loaded() {
+    let missing = load_filter(Err(std::io::ErrorKind::NotFound.into()), |message| {
+      panic!("unexpected warning: {message}");
+    });
+    assert!(!missing.enabled && missing.games.is_empty());
+
+    let valid = load_filter(
+      Ok(br#"{"enabled":true,"games":["game.exe"]}"#.to_vec()),
+      |message| panic!("unexpected warning: {message}"),
+    );
+    assert!(valid.enabled);
+    assert_eq!(valid.games, ["game.exe"]);
+  }
+
+  #[test]
+  fn warns_on_corruption_and_read_errors_without_logging_private_details() {
+    let mut warnings = Vec::new();
+    let invalid = load_filter(Ok(br#"{"enabled":"private-value"}"#.to_vec()), |message| {
+      warnings.push(message.to_owned());
+    });
+    let unreadable = load_filter(
+      Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "private-path",
+      )),
+      |message| warnings.push(message.to_owned()),
+    );
+    assert!(!invalid.enabled && invalid.games.is_empty());
+    assert!(!unreadable.enabled && unreadable.games.is_empty());
+    assert_eq!(
+      warnings,
+      [
+        "Could not parse foreground game settings (Data)",
+        "Could not read foreground game settings (PermissionDenied)"
+      ]
+    );
   }
 
   #[test]

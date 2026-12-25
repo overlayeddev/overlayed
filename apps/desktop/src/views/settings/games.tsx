@@ -52,7 +52,10 @@ export function Games() {
           onCheckedChange={enabled => void save({ ...filter, enabled })}
         />
       </div>
-      <p>Turn this off to move the overlay. Your show/hide hotkey still works independently.</p>
+      <p>
+        With the filter on, Show Overlayed in the system tray opens Settings. Turn the filter off to position the
+        overlay, then turn it back on. The show/hide hotkey still works independently.
+      </p>
       <div className="flex gap-2">
         <select
           aria-label="Running apps"
